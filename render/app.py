@@ -263,6 +263,28 @@ def status():
     return jsonify(s)
 
 
+@app.get("/debug")
+def debug():
+    out = {
+        "accounts": len(ACCOUNTS),
+        "env_accounts_len": len(os.environ.get("ACCOUNTS", "")),
+        "serve_main": SERVE_MAIN,
+        "serve_main_exists": os.path.exists(SERVE_MAIN),
+        "tunnel_host": TUNNEL_HOST,
+    }
+    if ACCOUNTS:
+        a = ACCOUNTS[0]
+        r = kaggle_cli(["kernels", "status", f"{a['user']}/{a['slug']}"], a, timeout=90)
+        out["status_rc"] = r.returncode
+        out["status_out"] = (r.stdout or "")[:300]
+        out["status_err"] = (r.stderr or "")[:300]
+        q = kaggle_cli(["quota", "--format", "json"], a, timeout=90)
+        out["quota_rc"] = q.returncode
+        out["quota_out"] = (q.stdout or "")[:200]
+        out["quota_err"] = (q.stderr or "")[:300]
+    return jsonify(out)
+
+
 @app.route("/tick", methods=["GET", "POST", "HEAD"])
 def tick():
     ensure_async()
