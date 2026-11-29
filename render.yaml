@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: kaggle-scheduler
+    runtime: python
+    plan: free
+    region: singapore
+    buildCommand: pip install -r render/requirements.txt
+    startCommand: gunicorn --chdir render app:app --bind 0.0.0.0:$PORT --timeout 180
+    envVars:
+      - key: API_KEY
+        sync: false
+      - key: TUNNEL_HOST
+        value: https://k.cciradih.eu.org
+      - key: TUNNEL_TOKEN
+        sync: false
+      - key: DATASET
+        value: cciradih/qwen36-35b-a3b-mtp-q4k
+      - key: ACCOUNTS
+        sync: false
+      - key: NTFY_TOPIC
+        value: dsh-api-tz2
