@@ -148,6 +148,17 @@ def notify(msg):
         pass
 
 
+def account_ready(acct):
+    """True only if the target kernel already exists (pushing a new slug can queue for a long time)."""
+    st = kernel_status(acct)
+    if not st:
+        return False
+    low = st.lower()
+    if "404" in st or "not found" in low:
+        return False
+    return True
+
+
 def choose_next():
     with LOCK:
         cur = STATE["active"]
@@ -162,6 +173,9 @@ def choose_next():
             continue
         if quota_gpu_hours(acct) < 3.0:
             log("skip low quota", acct["user"])
+            continue
+        if not account_ready(acct):
+            log("skip no kernel", acct["user"], acct["slug"])
             continue
         return acct
     return None
