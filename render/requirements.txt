@@ -1,3 +1,4 @@
 flask>=3.0
 gunicorn
+six
 kaggle==2.2.5
