@@ -7,7 +7,6 @@ import tempfile
 import threading
 import time
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 from flask import Flask, jsonify, request
@@ -34,9 +33,11 @@ STATE = {
     "last_action": "",
     "last_tick": 0.0,
     "job": False,
+    "warmed": None,          # active kernel that has been warmed up
+    "warming": False,
+    "last_warmup": "",
 }
 QUOTA_CACHE = {}
-ACCOUNT_CACHE = {"ts": 0.0, "data": None}
 
 
 def log(*a):
@@ -155,6 +156,43 @@ def health():
         return {"status": "error", "error": str(e)}
 
 
+def warmup():
+    """One tiny inference so the first real user request doesn't pay CUDA/model warm-up."""
+    with LOCK:
+        active = dict(STATE["active"]) if STATE["active"] else None
+        if not active or STATE["warming"]:
+            return
+        STATE["warming"] = True
+    t0 = time.time()
+    try:
+        body = json.dumps({
+            "model": "qwen3.6-35b-a3b",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 1,
+        }).encode()
+        req = urllib.request.Request(
+            TUNNEL_HOST + "/v1/chat/completions", data=body, method="POST",
+            headers={
+                "Authorization": "Bearer " + API_KEY,
+                "Content-Type": "application/json",
+                "User-Agent": "Mozilla/5.0 (kaggle-scheduler)",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=240) as r:
+            r.read()
+        with LOCK:
+            STATE["warmed"] = dict(active)
+            STATE["last_warmup"] = "ok %.0fs" % (time.time() - t0)
+        log("warmup ok", active, "%.1fs" % (time.time() - t0))
+    except Exception as e:
+        with LOCK:
+            STATE["last_warmup"] = "fail: %s" % e
+        log("warmup fail", repr(e))
+    finally:
+        with LOCK:
+            STATE["warming"] = False
+
+
 def notify(msg):
     try:
         topic = os.environ.get("NTFY_TOPIC", "")
@@ -217,6 +255,8 @@ def rotate(reason):
             STATE["fail_count"] = 0
             STATE["first_fail"] = 0.0
             STATE["last_action"] = f"pushed {acct['user']}/{acct['slug']} ({reason})"
+            STATE["warmed"] = None
+            STATE["last_warmup"] = ""
         notify(f"pushed {acct['user']}/{acct['slug']} ({reason})")
         return True
     notify(f"push failed for {acct['user']}")
@@ -248,6 +288,9 @@ def ensure():
         with LOCK:
             STATE["fail_count"] = 0
             STATE["first_fail"] = 0.0
+            need_warm = STATE["warmed"] != active and not STATE["warming"]
+        if need_warm:
+            threading.Thread(target=warmup, daemon=True).start()
         if age > 10 * 3600:
             rotate("10h rotation")
         return
@@ -300,7 +343,6 @@ def status():
 
 @app.get("/debug")
 def debug():
-    global ACCOUNT_CACHE
     out = {
         "accounts": len(ACCOUNTS),
         "env_accounts_len": len(os.environ.get("ACCOUNTS", "")),
@@ -308,32 +350,16 @@ def debug():
         "serve_main_exists": os.path.exists(SERVE_MAIN),
         "tunnel_host": TUNNEL_HOST,
     }
-    with LOCK:
-        out["active"] = dict(STATE["active"]) if STATE["active"] else None
-        if STATE["active"] and STATE["started_at"]:
-            out["active_age_hours"] = round((time.time() - STATE["started_at"]) / 3600, 2)
-    now = time.time()
-    cache = ACCOUNT_CACHE
-    if not cache["data"] or now - cache["ts"] > 120:
-        def info(acct):
-            st = (kernel_status(acct) or "").strip()
-            return {
-                "user": acct["user"],
-                "slug": acct["slug"],
-                "status": st[:160] if st else "no-kernel",
-                "gpu_remaining_hours": round(quota_gpu_hours(acct), 2),
-            }
-        try:
-            with ThreadPoolExecutor(max_workers=6) as ex:
-                data = list(ex.map(info, ACCOUNTS))
-            cache = {"ts": now, "data": data}
-            ACCOUNT_CACHE = cache
-        except Exception as e:
-            out["error"] = repr(e)
-    out["accounts_detail"] = cache["data"] or []
-    out["cached_at"] = cache["ts"]
+    if ACCOUNTS:
+        a = ACCOUNTS[0]
+        r = kaggle_cli(["kernels", "status", f"{a['user']}/{a['slug']}"], a, timeout=90)
+        out["status_rc"] = r.returncode
+        out["status_out"] = (r.stdout or "")[:1000]
+        out["status_err"] = (r.stderr or "")[:2000]
+        q = kaggle_cli(["quota", "--format", "json"], a, timeout=90)
+        out["quota_rc"] = q.returncode
+        out["quota_out"] = (q.stdout or "")[:200]
     return jsonify(out)
-
 
 @app.route("/tick", methods=["GET", "POST", "HEAD"])
 def tick():
