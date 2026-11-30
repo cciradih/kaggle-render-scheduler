@@ -92,7 +92,10 @@ def kernel_started_at(acct):
             if k.get("ref", "").lower() != f"{acct['user']}/{acct['slug']}".lower():
                 continue
             t = k.get("lastRunTime") or ""
-            return datetime.strptime(t, "%Y/%m/%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+            m = re.match(r"(\d{4})/(\d{1,2})/(\d{1,2}) (\d{1,2}):(\d{1,2}):(\d{1,2})", t)
+            if m:
+                y, mo, d, hh, mi, ss = (int(x) for x in m.groups())
+                return datetime(y, mo, d, hh, mi, ss, tzinfo=timezone.utc).timestamp()
     except Exception as e:
         log("start time fail", acct["user"], e)
     return None
