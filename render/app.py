@@ -93,10 +93,16 @@ def kernel_started_at(acct):
             if k.get("ref", "").lower() != f"{acct['user']}/{acct['slug']}".lower():
                 continue
             t = k.get("lastRunTime") or ""
-            m = re.match(r"(\d{4})/(\d{1,2})/(\d{1,2}) (\d{1,2}):(\d{1,2}):(\d{1,2})", t)
-            if m:
-                y, mo, d, hh, mi, ss = (int(x) for x in m.groups())
-                return datetime(y, mo, d, hh, mi, ss, tzinfo=timezone.utc).timestamp()
+            try:
+                dt = datetime.fromisoformat(t)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt.timestamp()
+            except Exception:
+                m = re.match(r"(\d{4})/(\d{1,2})/(\d{1,2}) (\d{1,2}):(\d{1,2}):(\d{1,2})", t)
+                if m:
+                    y, mo, d, hh, mi, ss = (int(x) for x in m.groups())
+                    return datetime(y, mo, d, hh, mi, ss, tzinfo=timezone.utc).timestamp()
     except Exception as e:
         log("start time fail", acct["user"], e)
     return None
@@ -271,15 +277,19 @@ def ensure():
         started = STATE["started_at"]
     if not active:
         found = find_running()
-        if found:
-            with LOCK:
-                STATE["active"] = {"user": found["acct"]["user"], "slug": found["acct"]["slug"]}
-                STATE["started_at"] = found.get("started_at") or now
-            log("adopted running kernel", STATE["active"], "age_h", round((now - STATE["started_at"]) / 3600, 2))
+        if not found:
+            rotate("no active kernel")
             return
-        rotate("no active kernel")
+        with LOCK:
+            STATE["active"] = {"user": found["acct"]["user"], "slug": found["acct"]["slug"]}
+            STATE["started_at"] = found.get("started_at") or now
+        log("adopted running kernel", STATE["active"], "age_h", round((now - STATE["started_at"]) / 3600, 2))
+        h = health()
+        with LOCK:
+            STATE["last_health"] = h
+        if h.get("status") == "ok":
+            threading.Thread(target=warmup, daemon=True).start()
         return
-
     age = now - started
     h = health()
     with LOCK:
