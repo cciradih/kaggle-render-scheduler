@@ -8,6 +8,7 @@ import threading
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 
 from flask import Flask, jsonify, request
 
@@ -83,12 +84,27 @@ def kernel_status(acct):
         return ""
 
 
+def kernel_started_at(acct):
+    """Best-effort session start time from kernels list lastRunTime (Kaggle returns UTC)."""
+    try:
+        r = kaggle_cli(["kernels", "list", "--user", acct["user"], "--format", "json", "--page-size", "50"], acct, timeout=90)
+        for k in json.loads(r.stdout or "[]"):
+            if k.get("ref", "").lower() != f"{acct['user']}/{acct['slug']}".lower():
+                continue
+            t = k.get("lastRunTime") or ""
+            return datetime.strptime(t, "%Y/%m/%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+    except Exception as e:
+        log("start time fail", acct["user"], e)
+    return None
+
+
 def find_running():
     for acct in ACCOUNTS:
         st = kernel_status(acct).upper()
         if "RUNNING" in st:
-            log("found running", acct["user"], acct["slug"], st)
-            return acct
+            started = kernel_started_at(acct)
+            log("found running", acct["user"], acct["slug"], st, "started", started)
+            return {"acct": acct, "started_at": started}
     return None
 
 
@@ -214,9 +230,9 @@ def ensure():
         found = find_running()
         if found:
             with LOCK:
-                STATE["active"] = {"user": found["user"], "slug": found["slug"]}
-                STATE["started_at"] = now
-            log("adopted running kernel", STATE["active"])
+                STATE["active"] = {"user": found["acct"]["user"], "slug": found["acct"]["slug"]}
+                STATE["started_at"] = found.get("started_at") or now
+            log("adopted running kernel", STATE["active"], "age_h", round((now - STATE["started_at"]) / 3600, 2))
             return
         rotate("no active kernel")
         return
@@ -291,6 +307,8 @@ def debug():
     }
     with LOCK:
         out["active"] = dict(STATE["active"]) if STATE["active"] else None
+        if STATE["active"] and STATE["started_at"]:
+            out["active_age_hours"] = round((time.time() - STATE["started_at"]) / 3600, 2)
     now = time.time()
     cache = ACCOUNT_CACHE
     if not cache["data"] or now - cache["ts"] > 120:
