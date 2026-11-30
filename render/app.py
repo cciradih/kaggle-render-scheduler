@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 from flask import Flask, jsonify, request
 
@@ -34,6 +35,7 @@ STATE = {
     "job": False,
 }
 QUOTA_CACHE = {}
+ACCOUNT_CACHE = {"ts": 0.0, "data": None}
 
 
 def log(*a):
@@ -279,6 +281,7 @@ def status():
 
 @app.get("/debug")
 def debug():
+    global ACCOUNT_CACHE
     out = {
         "accounts": len(ACCOUNTS),
         "env_accounts_len": len(os.environ.get("ACCOUNTS", "")),
@@ -286,16 +289,28 @@ def debug():
         "serve_main_exists": os.path.exists(SERVE_MAIN),
         "tunnel_host": TUNNEL_HOST,
     }
-    if ACCOUNTS:
-        a = ACCOUNTS[0]
-        r = kaggle_cli(["kernels", "status", f"{a['user']}/{a['slug']}"], a, timeout=90)
-        out["status_rc"] = r.returncode
-        out["status_out"] = (r.stdout or "")[:1000]
-        out["status_err"] = (r.stderr or "")[:2000]
-        q = kaggle_cli(["quota", "--format", "json"], a, timeout=90)
-        out["quota_rc"] = q.returncode
-        out["quota_out"] = (q.stdout or "")[:200]
-        out["quota_err"] = (q.stderr or "")[:2000]
+    with LOCK:
+        out["active"] = dict(STATE["active"]) if STATE["active"] else None
+    now = time.time()
+    cache = ACCOUNT_CACHE
+    if not cache["data"] or now - cache["ts"] > 120:
+        def info(acct):
+            st = (kernel_status(acct) or "").strip()
+            return {
+                "user": acct["user"],
+                "slug": acct["slug"],
+                "status": st[:160] if st else "no-kernel",
+                "gpu_remaining_hours": round(quota_gpu_hours(acct), 2),
+            }
+        try:
+            with ThreadPoolExecutor(max_workers=6) as ex:
+                data = list(ex.map(info, ACCOUNTS))
+            cache = {"ts": now, "data": data}
+            ACCOUNT_CACHE = cache
+        except Exception as e:
+            out["error"] = repr(e)
+    out["accounts_detail"] = cache["data"] or []
+    out["cached_at"] = cache["ts"]
     return jsonify(out)
 
 
